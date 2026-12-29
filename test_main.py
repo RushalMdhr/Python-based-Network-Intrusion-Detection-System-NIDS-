@@ -70,14 +70,36 @@ class TrafficAnalyzerTests(unittest.TestCase):
 
     def test_counts_destination_ports_and_finds_port_threshold(self) -> None:
         source = "192.0.2.10"
-        for port in (22, 80, 443, 443):
-            packet = Ether() / IP(src=source, dst="198.51.100.20") / TCP(dport=port)
+        destination = "198.51.100.20"
+        for port in (22, 80, 443, 443, 8080):
+            packet = (
+                Ether()
+                / IP(src=source, dst=destination)
+                / TCP(dport=port, flags="S")
+            )
             self.analyzer.process_packet(packet, timestamp=10)
 
+        self.assertEqual(self.analyzer.destination_port_counts, {22: 1, 80: 1, 443: 2, 8080: 1})
         self.assertEqual(
-            self.analyzer.destination_port_counts, {22: 1, 80: 1, 443: 2}
+            self.analyzer.unique_destination_ports_by_endpoint[(source, destination)],
+            {22, 80, 443, 8080},
         )
-        self.assertEqual(self.analyzer.get_port_scan_candidates(), {source: 3})
+        self.assertEqual(len(self.analyzer.alerts), 1)
+        self.assertEqual(self.analyzer.alerts[0].source_ip, source)
+        self.assertEqual(self.analyzer.alerts[0].destination_ip, destination)
+        self.assertEqual(
+            self.analyzer.alerts[0].detected_ports, (22, 80, 443, 8080)
+        )
+        self.assertEqual(
+            self.analyzer.alerts[0].timestamp,
+            "1970-01-01T00:00:10+00:00",
+        )
+        self.assertEqual(self.analyzer.alerts[0].severity, "medium")
+        self.assertEqual(
+            self.analyzer.drain_alerts(),
+            [self.analyzer.alerts[0]],
+        )
+        self.assertEqual(self.analyzer.drain_alerts(), [])
 
     def test_calculates_recent_total_and_per_source_frequency(self) -> None:
         packets = [
@@ -140,6 +162,127 @@ class TrafficAnalyzerTests(unittest.TestCase):
             TrafficAnalyzer(port_threshold=0)
         with self.assertRaises(ValueError):
             self.analyzer.process_packet(Ether() / IP(), timestamp=float("inf"))
+
+    def test_classifies_incoming_outgoing_internal_and_external_packets(self) -> None:
+        analyzer = TrafficAnalyzer(local_ips={"192.0.2.10", "192.0.2.11"})
+        packets = [
+            Ether() / IP(src="198.51.100.1", dst="192.0.2.10") / TCP(dport=80),
+            Ether() / IP(src="192.0.2.10", dst="198.51.100.1") / TCP(dport=443),
+            Ether() / IP(src="192.0.2.10", dst="192.0.2.11") / UDP(dport=53),
+            Ether() / IP(src="198.51.100.1", dst="198.51.100.2") / ICMP(),
+        ]
+
+        for packet in packets:
+            analyzer.process_packet(packet, timestamp=10)
+
+        self.assertEqual(
+            analyzer.direction_counts,
+            {"incoming": 1, "outgoing": 1, "internal": 1, "external": 1, "unknown": 0},
+        )
+        unknown_direction_analyzer = TrafficAnalyzer()
+        unknown_direction_analyzer.process_packet(packets[0], timestamp=10)
+        self.assertEqual(unknown_direction_analyzer.direction_counts["unknown"], 1)
+
+    def test_tracks_tcp_syn_syn_ack_and_completed_handshake_separately(self) -> None:
+        client = "192.0.2.10"
+        server = "198.51.100.20"
+        handshake = [
+            (
+                Ether() / IP(src=client, dst=server)
+                / TCP(sport=50000, dport=443, flags="S"),
+                10,
+            ),
+            (
+                Ether() / IP(src=server, dst=client)
+                / TCP(sport=443, dport=50000, flags="SA"),
+                10.1,
+            ),
+            (
+                Ether() / IP(src=client, dst=server)
+                / TCP(sport=50000, dport=443, flags="A"),
+                10.2,
+            ),
+        ]
+
+        for packet, timestamp in handshake:
+            self.analyzer.process_packet(packet, timestamp=timestamp)
+
+        self.assertEqual(self.analyzer.tcp_syn_packet_counts[(client, server)], 1)
+        self.assertEqual(self.analyzer.tcp_syn_ack_packet_counts[(server, client)], 1)
+        self.assertEqual(
+            self.analyzer.tcp_established_connection_counts[(client, server)], 1
+        )
+
+    def test_alerts_once_per_source_destination_window_and_again_next_window(self) -> None:
+        source = "192.0.2.10"
+        destination = "198.51.100.20"
+        for index, port in enumerate((80, 443, 8080, 8443)):
+            packet = (
+                Ether()
+                / IP(src=source, dst=destination)
+                / TCP(dport=port, flags="S")
+            )
+            self.analyzer.process_packet(packet, timestamp=10 + index * 0.1)
+
+        self.assertEqual(len(self.analyzer.alerts), 1)
+        self.assertEqual(
+            self.analyzer.alerts[0].detected_ports, (80, 443, 8080, 8443)
+        )
+
+        for index, port in enumerate((80, 443, 8080, 8443), start=1):
+            packet = (
+                Ether()
+                / IP(src=source, dst=destination)
+                / TCP(dport=port, flags="S")
+            )
+            self.analyzer.process_packet(packet, timestamp=15 + index * 0.1)
+
+        self.assertEqual(len(self.analyzer.alerts), 2)
+
+    def test_does_not_alert_for_normal_https_or_dns_and_scopes_destination(self) -> None:
+        packets = [
+            Ether()
+            / IP(src="192.0.2.10", dst="198.51.100.20")
+            / TCP(dport=443, flags="S"),
+            Ether()
+            / IP(src="192.0.2.10", dst="198.51.100.20")
+            / TCP(dport=443, flags="S"),
+            Ether()
+            / IP(src="192.0.2.10", dst="198.51.100.53")
+            / UDP(dport=53),
+            Ether()
+            / IP(src="192.0.2.10", dst="198.51.100.53")
+            / UDP(dport=53),
+        ]
+        for index, packet in enumerate(packets):
+            self.analyzer.process_packet(packet, timestamp=10 + index)
+        self.assertEqual(self.analyzer.alerts, [])
+
+        # Ports aimed at different hosts do not combine into a scan of one host.
+        for index, (destination, port) in enumerate(
+            (("198.51.100.20", 22), ("198.51.100.21", 80), ("198.51.100.22", 443))
+        ):
+            packet = (
+                Ether()
+                / IP(src="192.0.2.11", dst=destination)
+                / TCP(dport=port, flags="S")
+            )
+            self.analyzer.process_packet(packet, timestamp=20 + index * 0.1)
+        self.assertEqual(self.analyzer.alerts, [])
+
+    def test_udp_port_diversity_can_trigger_alert(self) -> None:
+        for index, port in enumerate((1000, 1001, 1002, 1003)):
+            packet = (
+                Ether()
+                / IP(src="192.0.2.10", dst="198.51.100.20")
+                / UDP(dport=port)
+            )
+            self.analyzer.process_packet(packet, timestamp=10 + index * 0.1)
+
+        self.assertEqual(len(self.analyzer.alerts), 1)
+        self.assertEqual(
+            self.analyzer.alerts[0].detected_ports, (1000, 1001, 1002, 1003)
+        )
 
 
 if __name__ == "__main__":
