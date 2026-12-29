@@ -1,153 +1,163 @@
 # Python Network Intrusion Detection System
 
-A learning project that will grow into a network intrusion detection system
-(NIDS). It captures packets, prints summaries, and maintains traffic statistics
-that a later detection engine can consume. It does not block traffic.
+A learning project that captures and summarizes network packets, tracks traffic
+statistics, and raises a reviewable alert for possible port scanning. This is a
+passive monitor: it does **not** block IP addresses or change firewall rules.
 
-Only capture traffic on a network you own or are authorized to monitor.
+Only monitor networks you own or are authorized to inspect.
 
 ## What is implemented
 
-- `main.py` captures packets with Scapy, prints packet summaries, and displays
-  a final report.
-- `traffic_analysis.py` independently tracks source/destination packet counts,
-  TCP/UDP/ICMP/ARP counts, destination port counts, per-source distinct
-  destination ports, and packet frequencies over a sliding time window. It
-  also exposes source IPs meeting a configurable distinct-port threshold as
-  port-scan candidates; this is a statistical signal, not a definitive verdict.
-- `test_main.py` verifies summaries and traffic statistics with constructed
-  packets; it does not capture real network traffic.
-- `requirements.txt` lists Scapy, the only third-party package needed so far.
-- `.gitignore` keeps the local virtual environment and Python cache files out
-  of source control.
-
-Pandas, Streamlit, automated alerting, and automatic blocking are not included.
+- `main.py` captures packets with Scapy, prints packet summaries, classifies
+  traffic direction, and displays security alerts and statistics.
+- `traffic_analysis.py` contains the reusable `TrafficAnalyzer` and
+  `PortScanDetector`. The detector reports possible port scans; it does not
+  decide that an attack is confirmed.
+- `test_main.py` builds Scapy packets in memory and tests statistics, direction,
+  TCP handshakes, alert thresholds, time windows, and common HTTPS/DNS cases.
+- `requirements.txt` lists Scapy, the only third-party package currently used.
 
 ## Windows setup
 
-The project currently has a virtual environment in its `venv` folder. From
-this project folder, activate it in PowerShell:
+From this project folder, activate the virtual environment:
 
 ```powershell
 .\venv\Scripts\Activate.ps1
 ```
 
-If PowerShell does not allow activation, you can run commands through the
-environment's Python directly instead:
+Or run the environment's Python directly:
 
 ```powershell
 .\venv\Scripts\python.exe -m pip install -r requirements.txt
-.\venv\Scripts\python.exe -m unittest
+.\venv\Scripts\python.exe -m unittest -v
 ```
 
-The current environment was checked with Python 3.13.5. Install Scapy into this
-environment; no other project packages are needed yet.
+Live capture on Windows requires Npcap. Install Npcap and run with any required
+permissions for your selected network interface. Unit tests do not need Npcap
+or administrator permissions.
 
-Live packet capture on Windows also requires Npcap. Install it from the
-official Npcap website and follow its installation options. Capturing may
-require administrator privileges depending on the Npcap configuration and
-network interface.
+## Run a capture
 
-## Run
-
-Capture 10 packets:
+Capture 25 packets on Wi-Fi, analyze 10-second windows, and alert after more
+than 10 distinct destination ports:
 
 ```powershell
-python main.py --count 10
+python main.py --interface "Wi-Fi" --count 25 --window-seconds 10 --port-threshold 10
 ```
 
-Capture continuously until you press `Ctrl+C`:
+Run continuously until `Ctrl+C`:
 
 ```powershell
-python main.py
+python main.py --interface "Wi-Fi"
 ```
 
-Choose a 30-second sliding frequency window and flag sources that contact at
-least 20 unique destination ports:
+To choose a different window and alert threshold:
 
 ```powershell
 python main.py --window-seconds 30 --port-threshold 20
 ```
 
-Capture 25 packets on Wi-Fi using a 5-second window and a threshold of 10:
+The alert condition is **more than** the threshold, so a threshold of 20 alerts
+when the same source has attempted connections to at least 21 distinct ports
+on the same destination during one window.
+
+Direction is classified by comparing packet addresses with the local addresses
+on the selected interface. If automatic interface address detection is not
+right for your setup, provide one or more local addresses explicitly:
 
 ```powershell
-python main.py --interface "Wi-Fi" --count 25 --window-seconds 5 --port-threshold 10
+python main.py --interface "Wi-Fi" --local-ip 192.168.0.110
 ```
 
-If your computer has multiple network interfaces, select one by name:
+Repeat `--local-ip` to specify multiple local IPv4 or IPv6 addresses. Use
+`python main.py --help` to see all options.
 
-```powershell
-python main.py --interface "Wi-Fi" --count 10
-```
+## How the analysis works
 
-To see the available command-line options:
+### Direction and address statistics
 
-```powershell
-python main.py --help
-```
+`TrafficAnalyzer` counts packets by source IP, destination IP, protocol, and
+direction. If exactly the destination address is local, a packet is incoming;
+if exactly the source is local, it is outgoing. Packets between two local
+addresses are internal, and packets with neither endpoint local are external.
+When no local address is known, direction is marked unknown rather than
+guessing.
 
-The interface name depends on your computer. Scapy chooses a default interface
-if `--interface` is omitted.
+TCP and UDP destination ports are counted and tracked as unique sets for each
+`(source IP, destination IP)` pair. Thus, a host contacting several different
+servers does not combine those ports into one scan of a single server.
 
-## How the code works
+### TCP SYN and completed connections
 
-1. `argparse` reads optional interface and packet-count settings.
-2. Scapy's `sniff` captures packets. `store=False` means packets are handled
-   immediately instead of accumulated in memory.
-3. `summarize_packet` checks which network or transport layers are present and
-   formats a readable line.
-4. `TrafficAnalyzer.process_packet` updates cumulative counters and a deque
-   containing timestamps for only the recent time window. Expired timestamps
-   are removed as newer packets arrive or a report is requested. Its typed
-   `TrafficWindowStats` result gives the next detection module a stable
-   interface for window counts and rates.
-5. `TrafficAnalyzer.get_window_stats` reports recent packet totals and rates.
-   Rates use `packet count / configured window seconds`, including during the
-   initial partial window. The sliding interval is `(now - window, now]`, so a
-   packet exactly one full window old is expired.
-6. `TrafficAnalyzer.get_port_scan_candidates` reports source addresses that
-   have contacted at least the configured number of distinct TCP/UDP
-   destination ports. Repeated connections to the same port count once toward
-   this threshold. Normal software can contact many ports, so candidates need
-   investigation rather than automatic action.
-7. `unittest` builds example packets in memory and verifies summaries and
-   analysis without requiring Npcap or administrator privileges.
+The analyzer counts initial TCP SYN packets (SYN set, ACK not set) separately
+from completed TCP handshakes. It recognizes a completed handshake only when
+it observes the initial SYN, the returning SYN-ACK, and the final ACK in order
+within the configured window. SYN-ACK packets also have their own counter.
+This avoids treating every SYN attempt as a completed connection.
 
-`--count 0` means continue capturing until interrupted. A positive count stops
-after that many packets. The report shows cumulative counters for the capture
-and sliding-window frequency for the most recent interval. Source/destination
-and protocol counters are cumulative; window expiry does not erase them.
+### Port-scan alerts
 
-### Run the tests
+The detector uses fixed, consecutive time windows of `--window-seconds`
+seconds. It groups connection attempts by source IP, destination IP, and
+window. For each group it counts distinct destination ports:
+
+- TCP contributes initial SYN packets, not SYN-ACK or established-connection
+  data packets.
+- UDP contributes datagrams, since UDP has no TCP-style handshake.
+- Repeated packets to the same port count once.
+- A security alert is generated when the number of distinct ports exceeds
+  `--port-threshold`. Each source/destination pair produces at most one alert
+  in a given window. It may alert again in a later window if the behavior
+  continues.
+
+Every alert includes the source IP, destination IP, ports observed when the
+threshold was crossed, an ISO-8601 UTC timestamp, and severity (`medium`).
+Alerts are printed as they occur and counted in the final report. The
+`SecurityAlert` data object can also be consumed by a later logging or
+dashboard component.
+
+One ordinary HTTPS connection generally contacts TCP port 443, and ordinary
+DNS generally contacts UDP port 53. Repeated connections or queries to those
+ports do not build up distinct-port counts. The destination-specific threshold
+also prevents activity aimed at unrelated servers from being combined.
+
+### Limits and interpretation
+
+An alert means **suspicious port-diverse behavior**, not a confirmed attack.
+Legitimate software can contact many ports. Tune the window and threshold for
+your network and investigate an alert before drawing conclusions.
+
+Detection is limited to packets visible on the selected interface. Packet
+loss, NAT, asymmetric routing, incorrect local-IP configuration, and encrypted
+or otherwise unobserved traffic can affect the result. Fixed windows are
+aligned to Unix time boundaries; a scan split across two windows may not reach
+the threshold in either one. The handshake counter likewise requires observing
+all three handshake packets in order.
+
+No detection result triggers automatic blocking.
+
+## Verify without live network traffic
+
+Run the deterministic tests:
 
 ```powershell
 python -m unittest -v
 ```
 
-### Manually verify the analysis
+The port-scan tests construct SYN and UDP packets with chosen source IPs,
+destination IPs, ports, and timestamps. They verify the threshold crossing,
+alert contents, one-alert-per-window behavior, a fresh alert in the next
+window, and that repeated HTTPS/DNS ports do not trigger an alert. A separate
+test constructs the three TCP handshake packets and checks that the SYN and
+completed-connection counters differ as intended.
 
-1. Install Npcap and run a short capture on an interface you are authorized to
-   monitor: `python main.py --interface "Wi-Fi" --count 25 --window-seconds 10 --port-threshold 3`.
-2. Generate ordinary traffic yourself (for example, browse a few websites)
-   while the capture runs. The final report should show nonzero source,
-   destination, protocol, port, and recent packet counters for traffic visible
-   to the selected interface.
-3. The recent packet count and displayed rate should reflect packets from
-   approximately the last 10 seconds at report time. Captures shorter than the
-   window use the same fixed denominator, so rates may be lower at startup.
-4. The port candidate map should be empty unless one source contacted at least
-   three distinct TCP/UDP destination ports during the capture. This test only
-   observes traffic; it sends no scan traffic.
-5. For deterministic checks that do not depend on network activity, run
-   `python -m unittest -v`.
+For a live, passive check on an authorized interface, run:
 
-## Roadmap
+```powershell
+python main.py --interface "Wi-Fi" --count 25 --window-seconds 10 --port-threshold 10
+```
 
-1. Environment and project setup (complete)
-2. Packet capture and basic packet summaries (complete)
-3. Protocol, address, port, and frequency analysis (implemented here)
-4. Intrusion detection engine using the analyzer's statistics
-5. Suspicious-traffic rules and alerts
-6. Logging and dashboard
-7. Controlled tests on authorized traffic
+Browse normally while it captures. The final report should show directions
+and protocol/address counts for packets visible on that interface. This
+ordinary-traffic check is informational; the constructed-packet unit tests are
+the deterministic way to verify alert behavior.

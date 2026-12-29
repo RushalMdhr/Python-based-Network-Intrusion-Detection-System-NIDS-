@@ -1,7 +1,8 @@
 import argparse
+import ipaddress
 import math
 
-from scapy.all import ARP, IP, IPv6, TCP, UDP, sniff
+from scapy.all import ARP, IP, IPv6, TCP, UDP, conf, get_if_addr, get_if_addr6, sniff
 from scapy.packet import Packet
 
 from traffic_analysis import TrafficAnalyzer
@@ -68,24 +69,47 @@ def positive_int(value: str) -> int:
     return number
 
 
+def ip_address_arg(value: str) -> str:
+    try:
+        return str(ipaddress.ip_address(value))
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("must be a valid IP address") from error
+
+
+def get_interface_addresses(interface: str | None) -> set[str]:
+    selected_interface = interface or conf.iface
+    addresses = {get_if_addr(selected_interface), get_if_addr6(selected_interface)}
+    return {
+        str(ipaddress.ip_address(address))
+        for address in addresses
+        if address and not ipaddress.ip_address(address).is_unspecified
+    }
+
+
 def print_analysis_summary(analyzer: TrafficAnalyzer) -> None:
     window_stats = analyzer.get_window_stats()
     print("\n--- Traffic analysis ---")
     print(f"Packets by source IP: {dict(analyzer.source_packet_counts)}")
     print(f"Packets by destination IP: {dict(analyzer.destination_packet_counts)}")
     print(f"Packets by protocol: {dict(analyzer.protocol_counts)}")
+    print(f"Packets by direction: {dict(analyzer.direction_counts)}")
     print(f"Packets by destination port: {dict(analyzer.destination_port_counts)}")
+    print(f"TCP initial SYN packets by endpoint: {dict(analyzer.tcp_syn_packet_counts)}")
+    print(
+        "Completed TCP handshakes by endpoint: "
+        f"{dict(analyzer.tcp_established_connection_counts)}"
+    )
+    print(
+        "Unique destination ports by source/destination: "
+        f"{dict(analyzer.unique_destination_ports_by_endpoint)}"
+    )
     print(
         f"Packets in last {analyzer.window_seconds:g}s: "
         f"{window_stats.packet_count} "
         f"({window_stats.packets_per_second:.2f} packets/second)"
     )
     print(f"Recent packets by source IP: {window_stats.packets_by_source}")
-    print(
-        "Sources contacting many destination ports "
-        f"(threshold {analyzer.port_threshold}): "
-        f"{analyzer.get_port_scan_candidates()}"
-    )
+    print(f"Port-scan security alerts generated: {len(analyzer.alerts)}")
 
 
 def main() -> None:
@@ -112,18 +136,41 @@ def main() -> None:
         "--port-threshold",
         type=positive_int,
         default=10,
-        help="distinct destination ports from one source that flag a candidate",
+        help="distinct ports that must be exceeded for a port-scan alert",
+    )
+    parser.add_argument(
+        "--local-ip",
+        action="append",
+        type=ip_address_arg,
+        help=(
+            "local IP address used to classify packet direction; may be repeated "
+            "(default: detect addresses on the selected interface)"
+        ),
     )
     args = parser.parse_args()
 
+    local_ips = (
+        set(args.local_ip)
+        if args.local_ip
+        else get_interface_addresses(args.interface)
+    )
     analyzer = TrafficAnalyzer(
         window_seconds=args.window_seconds,
         port_threshold=args.port_threshold,
+        local_ips=local_ips,
     )
 
     def handle_packet(packet: Packet) -> None:
         analyzer.process_packet(packet)
         print(summarize_packet(packet))
+        for alert in analyzer.drain_alerts():
+            print(
+                "SECURITY ALERT "
+                f"[{alert.severity.upper()}] "
+                f"{alert.source_ip} -> {alert.destination_ip} | "
+                f"ports={list(alert.detected_ports)} | "
+                f"time={alert.timestamp} | suspicious behavior, not a confirmed attack"
+            )
 
     print("Starting packet capture. Press Ctrl+C to stop.")
     try:
